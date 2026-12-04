@@ -9,26 +9,12 @@ const MAX_RADIUS = 9;
 const INFLUENCE_RADIUS = 150;
 const DOT_MIN_RADIUS = 0.3;
 
-// --- Shockwave on click: each dot gets an (offset, velocity) pushed by passing rings,
-// then springs back to 0. A bold, springy kick: a wide, Gaussian-shaped push and an
-// underdamped spring that overshoots before it settles. Rings expand at WAVE_SPEED and
-// weaken (fade) as they travel. ---
-const MAX_WAVES = 6;
-const WAVE_SPEED = 400; // px/s
-const WAVE_BAND = 200; // px — beyond this the Gaussian kick is negligible, skip the dot
-const WAVE_GAUSSIAN_SIGMA = 70; // px — width of the kick's Gaussian falloff
-const WAVE_KICK = 900; // px/s outward kick at the ring's center
-const OFFSET_STIFFNESS = 60;
-const OFFSET_DAMPING = 9;
-const SHOCKWAVE_GROW = 1.4; // size multiplier at the peak of a ring passing through
-const OFFSET_REST_EPSILON = 0.05;
 const MAX_DT = 1 / 30;
 
-// The biggest a dot ever gets drawn at — MAX_RADIUS under full spotlight strength,
-// further grown by SHOCKWAVE_GROW mid-ring. The grid keeps every column/row this far
-// inside the canvas edge (plus a hair more) so that dot is never clipped, however close
-// its column sits to the edge.
-const GRID_PADDING = MAX_RADIUS * SHOCKWAVE_GROW + 2;
+// The biggest a dot ever gets drawn at — MAX_RADIUS under full spotlight strength.
+// The grid keeps every column/row this far inside the canvas edge (plus a hair more)
+// so that dot is never clipped, however close its column sits to the edge.
+const GRID_PADDING = MAX_RADIUS + 2;
 
 // Idle dots sit at --dot-idle; dots lit by the spotlight or a passing wave blend
 // toward --accent — solid tints, not opacity, so nothing turns grayish on --paper.
@@ -61,10 +47,6 @@ const RESIZE_DEBOUNCE_MS = 120;
 
 function easeOutCubic(t: number) {
     return 1 - Math.pow(1 - t, 3);
-}
-
-function smoothstep(t: number) {
-    return t * t * (3 - 2 * t);
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -106,17 +88,10 @@ function buildColorSteps(idle: RGB, accent: RGB): string[] {
     return steps;
 }
 
-interface Wave {
-    x: number;
-    y: number;
-    r: number;
-}
-
 export default function DotGrid() {
     const containerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const targetRef = useRef({ x: -9999, y: -9999 });
-    const wavesRef = useRef<Wave[]>([]);
 
     useEffect(() => {
         const container = containerRef.current;
@@ -160,10 +135,6 @@ export default function DotGrid() {
         // margin is identical on both sides.
         let gridOffsetX = 0;
         let gridOffsetY = 0;
-        let offsetX = new Float32Array(0);
-        let offsetY = new Float32Array(0);
-        let velX = new Float32Array(0);
-        let velY = new Float32Array(0);
         // The "wants to come out" lean — a critically damped spring per dot.
         let leanOffX = new Float32Array(0);
         let leanOffY = new Float32Array(0);
@@ -226,21 +197,12 @@ export default function DotGrid() {
             rows = Math.max(1, Math.floor((height - 2 * GRID_PADDING) / GRID_GAP) + 1);
             gridOffsetX = (width - (cols - 1) * GRID_GAP) / 2;
             gridOffsetY = (height - (rows - 1) * GRID_GAP) / 2;
-            // Float32Array zero-fills by default, so every dot's offset/velocity/lean
-            // starts at rest — nothing carries over and jumps after a rebuild.
-            offsetX = new Float32Array(cols * rows);
-            offsetY = new Float32Array(cols * rows);
-            velX = new Float32Array(cols * rows);
-            velY = new Float32Array(cols * rows);
+            // Float32Array zero-fills by default, so every dot's lean starts at rest —
+            // nothing carries over and jumps after a rebuild.
             leanOffX = new Float32Array(cols * rows);
             leanOffY = new Float32Array(cols * rows);
             leanVelX = new Float32Array(cols * rows);
             leanVelY = new Float32Array(cols * rows);
-
-            // Ripple rings carry (x, y) in the old canvas's coordinate space — keeping
-            // them across a rebuild would animate them from positions that no longer
-            // mean anything relative to the new grid.
-            wavesRef.current = [];
         };
 
         // Accumulates into one of COLOR_STEPS + 1 shared paths (by color bucket) rather
@@ -278,15 +240,6 @@ export default function DotGrid() {
             strength += (strengthTarget - strength) * smooth;
             cageAmount += (cageAmountTarget - cageAmount) * smooth;
 
-            const diagonal = Math.hypot(width, height);
-
-            if (physicsEnabled) {
-                for (const wave of wavesRef.current) {
-                    wave.r += WAVE_SPEED * dt;
-                }
-                wavesRef.current = wavesRef.current.filter((wave) => wave.r <= diagonal);
-            }
-
             ctx.clearRect(0, 0, width, height);
             const colorPaths: Path2D[] = colorSteps.map(() => new Path2D());
 
@@ -301,70 +254,10 @@ export default function DotGrid() {
                     const spotDist = Math.hypot(spotX - hx, spotY - hy);
                     const spotlightT = easeOutCubic(clamp(1 - spotDist / INFLUENCE_RADIUS, 0, 1));
                     const radius = BASE_RADIUS + (MAX_RADIUS - BASE_RADIUS) * spotlightT * strength;
+                    const drawRadius = radius;
 
-                    let ox = offsetX[index];
-                    let oy = offsetY[index];
-                    let vx = velX[index];
-                    let vy = velY[index];
-                    let ringBoost = 0;
-
-                    if (physicsEnabled) {
-                        let kickX = 0;
-                        let kickY = 0;
-
-                        for (const wave of wavesRef.current) {
-                            const ddx = hx - wave.x;
-                            const ddy = hy - wave.y;
-                            const d = Math.hypot(ddx, ddy);
-                            if (d <= 0) continue;
-                            const diff = Math.abs(d - wave.r);
-                            if (diff >= WAVE_BAND) continue;
-
-                            const fade = Math.pow(Math.max(0, 1 - wave.r / diagonal), 2);
-                            const gaussian = Math.exp(-Math.pow(diff / WAVE_GAUSSIAN_SIGMA, 2));
-                            const strengthKick = gaussian * fade;
-                            kickX += (ddx / d) * WAVE_KICK * strengthKick;
-                            kickY += (ddy / d) * WAVE_KICK * strengthKick;
-                            ringBoost = Math.max(ringBoost, strengthKick);
-                        }
-
-                        const atRest =
-                            kickX === 0 &&
-                            kickY === 0 &&
-                            Math.abs(ox) < OFFSET_REST_EPSILON &&
-                            Math.abs(oy) < OFFSET_REST_EPSILON &&
-                            Math.abs(vx) < OFFSET_REST_EPSILON &&
-                            Math.abs(vy) < OFFSET_REST_EPSILON;
-
-                        if (!atRest) {
-                            anyDotActive = true;
-
-                            // The wide Gaussian band keeps a dot "in" the kick for many
-                            // frames, so the kick is applied as a continuous force
-                            // (dt-scaled) rather than a raw per-frame add.
-                            vx += kickX * dt;
-                            vy += kickY * dt;
-
-                            const ax = -ox * OFFSET_STIFFNESS - vx * OFFSET_DAMPING;
-                            const ay = -oy * OFFSET_STIFFNESS - vy * OFFSET_DAMPING;
-                            vx += ax * dt;
-                            vy += ay * dt;
-                            ox += vx * dt;
-                            oy += vy * dt;
-
-                            offsetX[index] = ox;
-                            offsetY[index] = oy;
-                            velX[index] = vx;
-                            velY[index] = vy;
-                        }
-                    }
-
-                    const easedRingBoost = ringBoost > 0 ? smoothstep(Math.min(ringBoost, 1)) : 0;
-                    const drawRadius = ringBoost > 0 ? radius * (1 + (SHOCKWAVE_GROW - 1) * easedRingBoost) : radius;
-
-                    // How far this dot sits along the idle→accent blend: whichever is
-                    // stronger, being near the spotlight or being hit by a passing wave.
-                    const glow = clamp(Math.max(spotlightT * strength, easedRingBoost), 0, 1);
+                    // How far this dot sits along the idle→accent blend.
+                    const glow = clamp(spotlightT * strength, 0, 1);
                     const colorBucket = Math.round(glow * COLOR_STEPS);
 
                     // "Wants to come out": a lit dot leans toward the real cursor direction
@@ -407,9 +300,9 @@ export default function DotGrid() {
 
                     // Never crosses the edge — clamped to the same GRID_PADDING inset the
                     // grid itself is laid out inside, not a per-dot radius, so a column
-                    // leaning or kicked toward the edge still can't pile into the last one.
-                    const drawX = clamp(hx + ox + lox, GRID_PADDING, Math.max(GRID_PADDING, width - GRID_PADDING));
-                    const drawY = clamp(hy + oy + loy, GRID_PADDING, Math.max(GRID_PADDING, height - GRID_PADDING));
+                    // leaning toward the edge still can't pile into the last one.
+                    const drawX = clamp(hx + lox, GRID_PADDING, Math.max(GRID_PADDING, width - GRID_PADDING));
+                    const drawY = clamp(hy + loy, GRID_PADDING, Math.max(GRID_PADDING, height - GRID_PADDING));
 
                     addDotToPath(colorPaths[colorBucket], drawX, drawY, drawRadius);
                 }
@@ -423,7 +316,6 @@ export default function DotGrid() {
             // Nothing left moving and nothing waiting to settle — a further frame would
             // render identically to this one, so stop rather than redraw it forever.
             const settled =
-                wavesRef.current.length === 0 &&
                 !anyDotActive &&
                 Math.abs(goalX - spotX) < SETTLE_EPS_PX &&
                 Math.abs(goalY - spotY) < SETTLE_EPS_PX &&
@@ -475,12 +367,6 @@ export default function DotGrid() {
         const handlePointerLeaveWindow = () => {
             pointerInWindow = false;
         };
-        const handlePointerDown = (event: PointerEvent) => {
-            if (!physicsEnabled) return;
-            wavesRef.current.push({ x: event.clientX - rectLeft, y: event.clientY - rectTop, r: 0 });
-            if (wavesRef.current.length > MAX_WAVES) wavesRef.current.shift();
-            startLoop();
-        };
         // Touch has no hover, so a finger landing on the page only ever fires
         // pointerdown — never a pointermove first — and once the browser recognizes the
         // drag as a scroll it cancels pointer events entirely and stops sending
@@ -510,9 +396,6 @@ export default function DotGrid() {
         // directly too so the cached rect never lags behind during a scroll.
         const unsubscribeLenisScroll = window.__lenis?.on("scroll", updateRectPosition);
         document.addEventListener("pointerleave", handlePointerLeaveWindow);
-        // The canvas itself is pointer-events-none, so the click listener lives on its
-        // container instead.
-        container.addEventListener("pointerdown", handlePointerDown, { passive: true });
 
         const intersectionObserver = new IntersectionObserver((entries) => {
             isIntersecting = entries[entries.length - 1].isIntersecting;
@@ -577,7 +460,6 @@ export default function DotGrid() {
             unsubscribeLenisScroll?.();
             document.removeEventListener("pointerleave", handlePointerLeaveWindow);
             document.removeEventListener("visibilitychange", handleVisibilityChange);
-            container.removeEventListener("pointerdown", handlePointerDown);
             dprMediaQuery?.removeEventListener("change", handleDprChange);
             intersectionObserver.disconnect();
             resizeObserver.disconnect();
